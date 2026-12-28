@@ -8,6 +8,7 @@ from math import ceil
 from homeassistant.components.number import NumberDeviceClass, NumberEntity, NumberMode
 from homeassistant.const import UnitOfTime
 from homeassistant.core import HomeAssistant, callback
+from homeassistant.exceptions import ServiceValidationError
 from homeassistant.helpers.entity_platform import AddConfigEntryEntitiesCallback
 from homeassistant.helpers.update_coordinator import DataUpdateCoordinator
 
@@ -27,11 +28,7 @@ async def async_setup_entry(
     data = entry.runtime_data
     if not isinstance(data.device, BedJet):
         return
-    # Currently only for v3, until logic is figured out for v2. For now, users can use HA automations to stop early.
-    if not data.device.is_v2:
-        async_add_entities(
-            [BedJetNumberEntity(data.coordinator, data.device, entry.title)]
-        )
+    async_add_entities([BedJetNumberEntity(data.coordinator, data.device, entry.title)])
 
 
 class BedJetNumberEntity(BedJetEntity, NumberEntity):
@@ -59,4 +56,7 @@ class BedJetNumberEntity(BedJetEntity, NumberEntity):
 
     async def async_set_native_value(self, value: float) -> None:
         """Set new value."""
-        await self._device.set_runtime_remaining(minutes=int(value))
+        try:
+            await self._device.set_runtime_remaining(minutes=int(value))
+        except ValueError as err:
+            raise ServiceValidationError(str(err)) from err

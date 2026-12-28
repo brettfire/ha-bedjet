@@ -54,6 +54,12 @@ CLIENT_CHARACTERISTIC_CONFIG = "00002902-0000-1000-8000-00805f9b34fb"
 DISCONNECT_DELAY = 60
 OPERATING_MODE_CONFIRM_SECONDS = 5
 
+V2_MODE_IDS = {
+    OperatingMode.TURBO: 0x01,
+    OperatingMode.HEAT: 0x02,
+    OperatingMode.COOL: 0x03,
+}
+
 OPERATING_MODE_BUTTON_MAP = {
     OperatingMode.STANDBY: BedJetButton.OFF,
     OperatingMode.HEAT: BedJetButton.HEAT,
@@ -301,42 +307,36 @@ class BedJet:
     async def set_fan_speed(self, fan_speed: int) -> None:
         """Set fan speed."""
         if self._is_v2:
-            # V2 Protocol: SET_FAN (0x07)
-            # Packet: 58 07 0E [MODE] [STEP] [TEMP] [HRS] [MIN] 00 [CHK]
-
-            # 1. Determine Mode ID from current state
-            mode_id = 0x02  # Default Heat
-            if self.state.operating_mode == OperatingMode.TURBO:
-                mode_id = 0x01
-            elif self.state.operating_mode == OperatingMode.HEAT:
-                mode_id = 0x02
-            elif self.state.operating_mode == OperatingMode.COOL:
-                mode_id = 0x03
-
-            # 2. Calculate Fan Step
-            step = int(fan_speed / 5)
-
-            # 3. Handle Timer Preservation
-            total_seconds = int(self.state.runtime_remaining.total_seconds())
-            hours = total_seconds // 3600
-            minutes = (total_seconds % 3600) // 60
-
-            # 4. Handle Temperature and Mute Flag
-            temp_byte = round(self.state.target_temperature * 2)
-
-            # If currently Muted, add 0x80 to bitmask to PRESERVE mute state
-            if self.beeps_muted:
-                temp_byte |= 0x80
-
-            payload = bytearray(
-                [0x07, 0x0E, mode_id, step, temp_byte, hours, minutes, 0x00]
-            )
-            await self._send_command(payload)
+            await self._send_v2_run_settings(fan_speed, self.state.runtime_remaining)
             return
 
         # Original V3 Command
         command = bytearray((BedJetCommand.SET_FAN, int(fan_speed / 5) - 1))
         await self._send_command(command)
+
+    async def _send_v2_run_settings(
+        self, fan_speed: int, runtime_remaining: timedelta
+    ) -> None:
+        """Send the V2 command that sets the fan speed and run time together.
+
+        Packet: 58 07 0E [MODE] [STEP] [TEMP] [HRS] [MIN] 00 [CHK]. The mode and
+        temperature are part of it too, so the current ones are sent back unchanged.
+        """
+        mode_id = V2_MODE_IDS.get(self.state.operating_mode, 0x02)  # Default Heat
+
+        # Round up, so that changing the fan doesn't take time off a running timer
+        total_minutes = ceil(runtime_remaining.total_seconds() / 60)
+        hours, minutes = divmod(total_minutes, 60)
+
+        # If currently muted, add 0x80 to the temperature to preserve the mute state
+        temp_byte = round(self.state.target_temperature * 2)
+        if self.beeps_muted:
+            temp_byte |= 0x80
+
+        step = int(fan_speed / 5)
+        await self._send_command(
+            bytearray([0x07, 0x0E, mode_id, step, temp_byte, hours, minutes, 0x00])
+        )
 
     async def set_led(self, led: bool) -> None:
         """Set LED."""
@@ -485,12 +485,25 @@ class BedJet:
             self._fire_callbacks()
 
     async def set_runtime_remaining(self, hours: int = 0, minutes: int = 0) -> None:
-        """Set runtime remaining."""
+        """Set runtime remaining.
+
+        A V2 only takes a run time while heating or cooling: the command carries the
+        mode, so sending it to a BedJet that is off could start it, and turbo runs for
+        a fixed time.
+        """
         if self._is_v2:
-            _LOGGER.warning(
-                "%s: set_runtime_remaining is not supported on V2 devices",
-                self.name_and_address,
-            )
+            if self.state.operating_mode not in (
+                OperatingMode.HEAT,
+                OperatingMode.COOL,
+            ):
+                raise ValueError(
+                    "The run time can only be set while heating or cooling"
+                )
+            runtime = timedelta(hours=hours, minutes=minutes)
+            runtime = max(runtime, timedelta(minutes=1))
+            if self.state.maximum_runtime:
+                runtime = min(runtime, self.state.maximum_runtime)
+            await self._send_v2_run_settings(self.state.fan_speed, runtime)
             return
 
         if minutes >= 60:
